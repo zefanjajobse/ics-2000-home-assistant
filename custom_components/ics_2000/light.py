@@ -32,7 +32,7 @@ async def async_setup_entry(
                 entry.runtime_data, entity, entry.runtime_data.hub.local_address
             )
             for entity in entry.runtime_data.hub.devices
-            if type(entity) is dim_device.DimDevice
+            if isinstance(entity, dim_device.DimDevice)
         ]
     )
 
