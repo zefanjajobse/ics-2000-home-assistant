@@ -5,19 +5,29 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode, LightEntity
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
+    ColorMode,
+    LightEntity,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from ics_2000.entities import dim_device
+from ics_2000.entities import color_temperature_device, dim_device
 
 from . import HubConfigEntry
 from .const import DOMAIN
 from .coordinator import ICS200Coordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+# Zigbee reports colour temperature in mireds (1,000,000 / kelvin).
+# IKEA white-spectrum bulbs support roughly 2200 K (454 mired) to 4000 K (250 mired).
+MIN_KELVIN = 2200
+MAX_KELVIN = 4000
 
 
 async def async_setup_entry(
@@ -26,15 +36,21 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Setup the lights."""
-    async_add_entities(
-        [
-            DimmableLight(
-                entry.runtime_data, entity, entry.runtime_data.hub.local_address
+    lights: list[DimmableLight] = []
+    for entity in entry.runtime_data.hub.devices:
+        if isinstance(entity, color_temperature_device.ColorTemperatureDevice):
+            lights.append(
+                ColorTemperatureLight(
+                    entry.runtime_data, entity, entry.runtime_data.hub.local_address
+                )
             )
-            for entity in entry.runtime_data.hub.devices
-            if isinstance(entity, dim_device.DimDevice)
-        ]
-    )
+        elif isinstance(entity, dim_device.DimDevice):
+            lights.append(
+                DimmableLight(
+                    entry.runtime_data, entity, entry.runtime_data.hub.local_address
+                )
+            )
+    async_add_entities(lights)
 
 
 class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
@@ -54,7 +70,6 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self._light = light
         self._state: bool | None = None
         self._brightness = light.device_config.max_brightness
-        self._attr_color_mode = ColorMode.BRIGHTNESS
         self._local_address = local_address
         self._attr_unique_id = str(light.entity_id)
         self._attr_device_info = DeviceInfo(
@@ -116,6 +131,24 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
             self._light.turn_off, self._local_address is not None
         )
 
+    def _read_status(self, status: list) -> None:
+        """Read on/off and brightness from the status list."""
+        on_off_index = self._light.device_config.on_off_function
+        dim_index = self._light.device_config.dim_function
+        if (
+            on_off_index is not None
+            and 0 <= on_off_index < len(status)
+            and status[on_off_index] is not None
+        ):
+            self._state = status[on_off_index] == 1
+        if (
+            dim_index is not None
+            and 0 <= dim_index < len(status)
+            and isinstance(status[dim_index], (int, float))
+        ):
+            raw_brightness = max(0, min(self._max_brightness, status[dim_index]))
+            self._brightness = round(raw_brightness * 255 / self._max_brightness)
+
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
@@ -123,19 +156,74 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self._state = None
         self._brightness = None
         if isinstance(status, (list, tuple)):
-            on_off_index = self._light.device_config.on_off_function
-            dim_index = self._light.device_config.dim_function
-            if (
-                on_off_index is not None
-                and 0 <= on_off_index < len(status)
-                and status[on_off_index] is not None
-            ):
-                self._state = status[on_off_index] == 1
-            if (
-                dim_index is not None
-                and 0 <= dim_index < len(status)
-                and isinstance(status[dim_index], (int, float))
-            ):
-                raw_brightness = max(0, min(self._max_brightness, status[dim_index]))
-                self._brightness = round(raw_brightness * 255 / self._max_brightness)
+            self._read_status(list(status))
         self.async_write_ha_state()
+
+
+class ColorTemperatureLight(DimmableLight):
+    """Representation of a dimmable light with adjustable colour temperature."""
+
+    _attr_min_color_temp_kelvin = MIN_KELVIN
+    _attr_max_color_temp_kelvin = MAX_KELVIN
+
+    def __init__(
+        self,
+        coordinator: ICS200Coordinator,
+        light: color_temperature_device.ColorTemperatureDevice,
+        local_address: str | None,
+    ) -> None:
+        """Initialize a colour temperature light."""
+        super().__init__(coordinator, light, local_address)
+        self._color_temp_kelvin: int | None = None
+
+    @property
+    def color_mode(self) -> ColorMode:
+        """Set color mode for this entity."""
+        return ColorMode.COLOR_TEMP
+
+    @property
+    def supported_color_modes(self) -> set[ColorMode]:
+        """Flag supported color_modes (in an array format)."""
+        return {ColorMode.COLOR_TEMP}
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        """Return the colour temperature in kelvin."""
+        return self._color_temp_kelvin
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn on, and apply brightness and/or colour temperature if given."""
+        brightness = kwargs.get(ATTR_BRIGHTNESS)
+        kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+
+        if self._state is not True:
+            await self.hass.async_add_executor_job(
+                self._light.turn_on, self._local_address is not None
+            )
+            self._state = True
+
+        if brightness is not None:
+            brightness = max(0, min(255, int(brightness)))
+            dim_level = round(brightness * self._max_brightness / 255)
+            await self.hass.async_add_executor_job(self._light.dim, dim_level, False)
+
+        if kelvin is not None:
+            kelvin = max(MIN_KELVIN, min(MAX_KELVIN, int(kelvin)))
+            mired = round(1_000_000 / kelvin)
+            await self.hass.async_add_executor_job(
+                self._light.change_color_temperature, mired, False
+            )
+            self._color_temp_kelvin = kelvin
+            self.async_write_ha_state()
+
+    def _read_status(self, status: list) -> None:
+        """Read on/off, brightness and colour temperature from the status list."""
+        super()._read_status(status)
+        ct_index = self._light.device_config.color_temperature_function
+        if ct_index is not None and 0 <= ct_index < len(status):
+            raw = status[ct_index]
+            _LOGGER.debug("%s raw colour temperature value: %s", self._light.name, raw)
+            if isinstance(raw, (int, float)) and raw > 0:
+                self._color_temp_kelvin = max(
+                    MIN_KELVIN, min(MAX_KELVIN, round(1_000_000 / raw))
+                )
