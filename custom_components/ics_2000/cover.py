@@ -77,12 +77,12 @@ class WindowBlind(CoordinatorEntity[ICS200Coordinator], CoverEntity):
 
     async def async_open_cover(self, **kwargs) -> None:
         """Open blind."""
-        await self.hass.async_add_executor_job(self._blind.open)
+        await self.coordinator.command_queue.run(self._blind.open)
 
     async def async_close_cover(self, **kwargs) -> None:
         """Close blind."""
-        await self.hass.async_add_executor_job(self._blind.close)
+        await self.coordinator.command_queue.run(self._blind.close)
 
     async def async_stop_cover(self, **kwargs) -> None:
         """Stop blind."""
-        await self.hass.async_add_executor_job(self._blind.stop)
+        await self.coordinator.command_queue.run(self._blind.stop)

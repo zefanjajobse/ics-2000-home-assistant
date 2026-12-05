@@ -16,6 +16,7 @@ from ics_2000.entities import dim_device
 from . import HubConfigEntry
 from .const import DOMAIN
 from .coordinator import ICS200Coordinator
+from .optimistic import OptimisticState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +55,8 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self._light = light
         self._state: bool | None = None
         self._brightness = light.device_config.max_brightness
+        self._optimistic = OptimisticState()
+        self._optimistic_brightness: int | None = None
         self._attr_color_mode = ColorMode.BRIGHTNESS
         self._local_address = local_address
         self._attr_unique_id = str(light.entity_id)
@@ -95,6 +98,31 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         """Return the device-specific maximum brightness."""
         return self._light.device_config.max_brightness or 255
 
+    def _publish_requested_state(
+        self, state: bool, brightness: int | None = None
+    ) -> int:
+        """Show the requested state now and return the request id."""
+        self._state = state
+        if brightness is not None:
+            self._brightness = brightness
+        self._optimistic_brightness = brightness
+        generation = self._optimistic.begin()
+        self.async_write_ha_state()
+        return generation
+
+    async def _send_command(self, generation: int, previous: tuple, func, *args) -> None:
+        """Queue the hub command, keeping the requested state visible."""
+        try:
+            await self.coordinator.command_queue.run(func, *args)
+        except Exception:
+            if self._optimistic.fail(generation):
+                self._state, self._brightness = previous
+                self._optimistic_brightness = None
+                self.async_write_ha_state()
+            raise
+        else:
+            self._optimistic.finish(generation)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on without dimming, or dim an already-on light."""
         brightness = kwargs.get(ATTR_BRIGHTNESS)
@@ -103,25 +131,37 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
                 return
             brightness = max(0, min(255, int(brightness)))
             dim_level = round(brightness * self._max_brightness / 255)
-            await self.hass.async_add_executor_job(self._light.dim, dim_level, False)
-            return
-        else:
-            await self.hass.async_add_executor_job(
-                self._light.turn_on, self._local_address is not None
+            previous = (self._state, self._brightness)
+            generation = self._publish_requested_state(True, brightness)
+            await self._send_command(
+                generation, previous, self._light.dim, dim_level, False
             )
+            return
+        previous = (self._state, self._brightness)
+        generation = self._publish_requested_state(True)
+        await self._send_command(
+            generation,
+            previous,
+            self._light.turn_on,
+            self._local_address is not None,
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Instruct the light to turn off."""
-        await self.hass.async_add_executor_job(
-            self._light.turn_off, self._local_address is not None
+        previous = (self._state, self._brightness)
+        generation = self._publish_requested_state(False)
+        await self._send_command(
+            generation,
+            previous,
+            self._light.turn_off,
+            self._local_address is not None,
         )
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
+    def _read_hub_status(self) -> tuple[bool | None, int | None]:
+        """Return the on/off state and brightness last reported by the hub."""
         status = self.coordinator.hub.device_statuses.get(self._light.entity_id)
-        self._state = None
-        self._brightness = None
+        state = None
+        brightness = None
         if isinstance(status, (list, tuple)):
             on_off_index = self._light.device_config.on_off_function
             dim_index = self._light.device_config.dim_function
@@ -130,12 +170,35 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
                 and 0 <= on_off_index < len(status)
                 and status[on_off_index] is not None
             ):
-                self._state = status[on_off_index] == 1
+                state = status[on_off_index] == 1
             if (
                 dim_index is not None
                 and 0 <= dim_index < len(status)
                 and isinstance(status[dim_index], (int, float))
             ):
                 raw_brightness = max(0, min(self._max_brightness, status[dim_index]))
-                self._brightness = round(raw_brightness * 255 / self._max_brightness)
+                brightness = round(raw_brightness * 255 / self._max_brightness)
+        return state, brightness
+
+    def _hub_status_matches(self, state: bool | None, brightness: int | None) -> bool:
+        """Return True when the hub reports the state this entity is showing."""
+        if state is None or state != self._state:
+            return False
+        if self._optimistic_brightness is None:
+            return True
+        if brightness is None:
+            return False
+        return abs(brightness - self._optimistic_brightness) <= 1
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        state, brightness = self._read_hub_status()
+        if self._optimistic.active:
+            if not self._hub_status_matches(state, brightness):
+                return
+            self._optimistic.confirmed()
+        self._state = state
+        self._brightness = brightness
+        self._optimistic_brightness = None
         self.async_write_ha_state()
