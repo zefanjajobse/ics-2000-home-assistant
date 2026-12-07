@@ -19,6 +19,7 @@ from .coordinator import ICS200Coordinator
 from . import HubConfigEntry
 from .const import DOMAIN
 from .optimistic import OptimisticState
+from .queue import needs_command_pause
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
         self._switch = switch
         self._state = False
         self._optimistic = OptimisticState()
+        self._paced = needs_command_pause(switch.device_config.model_name)
         self._local_address = local_address
         self._attr_unique_id = str(switch.entity_id)
         self._attr_device_info = DeviceInfo(
@@ -88,7 +90,7 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
     async def _send_command(self, generation: int, previous: bool, func, *args) -> None:
         """Queue the hub command, keeping the requested state visible."""
         try:
-            await self.coordinator.command_queue.run(func, *args)
+            await self.coordinator.command_queue.run(func, *args, paced=self._paced)
         except Exception:
             if self._optimistic.fail(generation):
                 self._state = previous

@@ -18,6 +18,7 @@ from ics_2000.entities import blind_device
 from . import HubConfigEntry
 from .const import DOMAIN
 from .coordinator import ICS200Coordinator
+from .queue import needs_command_pause
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ class WindowBlind(CoordinatorEntity[ICS200Coordinator], CoverEntity):
         super().__init__(coordinator, context=str(blind.entity_id))
 
         self._blind = blind
+        self._paced = needs_command_pause(blind.device_config.model_name)
 
         self._attr_unique_id = str(blind.entity_id)
         self._attr_is_closed = None
@@ -77,12 +79,12 @@ class WindowBlind(CoordinatorEntity[ICS200Coordinator], CoverEntity):
 
     async def async_open_cover(self, **kwargs) -> None:
         """Open blind."""
-        await self.coordinator.command_queue.run(self._blind.open)
+        await self.coordinator.command_queue.run(self._blind.open, paced=self._paced)
 
     async def async_close_cover(self, **kwargs) -> None:
         """Close blind."""
-        await self.coordinator.command_queue.run(self._blind.close)
+        await self.coordinator.command_queue.run(self._blind.close, paced=self._paced)
 
     async def async_stop_cover(self, **kwargs) -> None:
         """Stop blind."""
-        await self.coordinator.command_queue.run(self._blind.stop)
+        await self.coordinator.command_queue.run(self._blind.stop, paced=self._paced)

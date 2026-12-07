@@ -22,6 +22,7 @@ from . import HubConfigEntry
 from .const import DOMAIN
 from .coordinator import ICS200Coordinator
 from .optimistic import OptimisticState
+from .queue import needs_command_pause
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self._brightness = light.device_config.max_brightness
         self._optimistic = OptimisticState()
         self._optimistic_brightness: int | None = None
+        self._paced = needs_command_pause(light.device_config.model_name)
         self._attr_color_mode = ColorMode.BRIGHTNESS
         self._local_address = local_address
         self._attr_unique_id = str(light.entity_id)
@@ -129,7 +131,7 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
     async def _send_command(self, generation: int, previous: tuple, func, *args) -> None:
         """Queue the hub command, keeping the requested state visible."""
         try:
-            await self.coordinator.command_queue.run(func, *args)
+            await self.coordinator.command_queue.run(func, *args, paced=self._paced)
         except Exception:
             if self._optimistic.fail(generation):
                 self._state, self._brightness = previous
@@ -302,17 +304,22 @@ class ColorTemperatureLight(DimmableLight):
         try:
             if was_off:
                 await self.coordinator.command_queue.run(
-                    self._light.turn_on, self._local_address is not None
+                    self._light.turn_on,
+                    self._local_address is not None,
+                    paced=self._paced,
                 )
             if brightness is not None:
                 dim_level = round(brightness * self._max_brightness / 255)
                 await self.coordinator.command_queue.run(
-                    self._light.dim, dim_level, False
+                    self._light.dim, dim_level, False, paced=self._paced
                 )
             if kelvin is not None:
                 mired = round(1_000_000 / kelvin)
                 await self.coordinator.command_queue.run(
-                    self._light.change_color_temperature, mired, False
+                    self._light.change_color_temperature,
+                    mired,
+                    False,
+                    paced=self._paced,
                 )
         except Exception:
             if self._optimistic.fail(generation):
