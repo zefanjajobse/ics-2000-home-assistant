@@ -21,6 +21,7 @@ from ics_2000.entities import color_temperature_device, dim_device
 from . import HubConfigEntry
 from .const import DOMAIN
 from .coordinator import ICS200Coordinator
+from .optimistic import OptimisticState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +71,9 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self._light = light
         self._state: bool | None = None
         self._brightness = light.device_config.max_brightness
+        self._optimistic = OptimisticState()
+        self._optimistic_brightness: int | None = None
+        self._attr_color_mode = ColorMode.BRIGHTNESS
         self._local_address = local_address
         self._attr_unique_id = str(light.entity_id)
         self._attr_device_info = DeviceInfo(
@@ -110,6 +114,31 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         """Return the device-specific maximum brightness."""
         return self._light.device_config.max_brightness or 255
 
+    def _publish_requested_state(
+        self, state: bool, brightness: int | None = None
+    ) -> int:
+        """Show the requested state now and return the request id."""
+        self._state = state
+        if brightness is not None:
+            self._brightness = brightness
+        self._optimistic_brightness = brightness
+        generation = self._optimistic.begin()
+        self.async_write_ha_state()
+        return generation
+
+    async def _send_command(self, generation: int, previous: tuple, func, *args) -> None:
+        """Queue the hub command, keeping the requested state visible."""
+        try:
+            await self.coordinator.command_queue.run(func, *args)
+        except Exception:
+            if self._optimistic.fail(generation):
+                self._state, self._brightness = previous
+                self._optimistic_brightness = None
+                self.async_write_ha_state()
+            raise
+        else:
+            self._optimistic.finish(generation)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on without dimming, or dim an already-on light."""
         brightness = kwargs.get(ATTR_BRIGHTNESS)
@@ -118,21 +147,36 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
                 return
             brightness = max(0, min(255, int(brightness)))
             dim_level = round(brightness * self._max_brightness / 255)
-            await self.hass.async_add_executor_job(self._light.dim, dim_level, False)
-            return
-        else:
-            await self.hass.async_add_executor_job(
-                self._light.turn_on, self._local_address is not None
+            previous = (self._state, self._brightness)
+            generation = self._publish_requested_state(True, brightness)
+            await self._send_command(
+                generation, previous, self._light.dim, dim_level, False
             )
+            return
+        previous = (self._state, self._brightness)
+        generation = self._publish_requested_state(True)
+        await self._send_command(
+            generation,
+            previous,
+            self._light.turn_on,
+            self._local_address is not None,
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Instruct the light to turn off."""
-        await self.hass.async_add_executor_job(
-            self._light.turn_off, self._local_address is not None
+        previous = (self._state, self._brightness)
+        generation = self._publish_requested_state(False)
+        await self._send_command(
+            generation,
+            previous,
+            self._light.turn_off,
+            self._local_address is not None,
         )
 
-    def _read_status(self, status: list) -> None:
+    def _read_status(self, status: list) -> tuple[bool | None, int | None]:
         """Read on/off and brightness from the status list."""
+        state = None
+        brightness = None
         on_off_index = self._light.device_config.on_off_function
         dim_index = self._light.device_config.dim_function
         if (
@@ -140,23 +184,50 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
             and 0 <= on_off_index < len(status)
             and status[on_off_index] is not None
         ):
-            self._state = status[on_off_index] == 1
+            state = status[on_off_index] == 1
         if (
             dim_index is not None
             and 0 <= dim_index < len(status)
             and isinstance(status[dim_index], (int, float))
         ):
             raw_brightness = max(0, min(self._max_brightness, status[dim_index]))
-            self._brightness = round(raw_brightness * 255 / self._max_brightness)
+            brightness = round(raw_brightness * 255 / self._max_brightness)
+        return state, brightness
+
+    def _read_hub_status(self) -> tuple[bool | None, int | None]:
+        """Return the on/off state and brightness last reported by the hub."""
+        status = self.coordinator.hub.device_statuses.get(self._light.entity_id)
+        if isinstance(status, (list, tuple)):
+            return self._read_status(list(status))
+        return None, None
+
+    def _hub_status_matches(self, state: bool | None, brightness: int | None) -> bool:
+        """Return True when the hub reports the state this entity is showing."""
+        if state is None or state != self._state:
+            return False
+        if self._optimistic_brightness is None:
+            return True
+        if brightness is None:
+            return False
+        return abs(brightness - self._optimistic_brightness) <= 1
+
+    def _apply_reported_status(
+        self, state: bool | None, brightness: int | None
+    ) -> None:
+        """Copy the hub status onto the entity."""
+        self._state = state
+        self._brightness = brightness
+        self._optimistic_brightness = None
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        status = self.coordinator.hub.device_statuses.get(self._light.entity_id)
-        self._state = None
-        self._brightness = None
-        if isinstance(status, (list, tuple)):
-            self._read_status(list(status))
+        state, brightness = self._read_hub_status()
+        if self._optimistic.active:
+            if not self._hub_status_matches(state, brightness):
+                return
+            self._optimistic.confirmed()
+        self._apply_reported_status(state, brightness)
         self.async_write_ha_state()
 
 
@@ -175,6 +246,10 @@ class ColorTemperatureLight(DimmableLight):
         """Initialize a colour temperature light."""
         super().__init__(coordinator, light, local_address)
         self._color_temp_kelvin: int | None = None
+        self._optimistic_color_mired: int | None = None
+        self._reported_color_temp: int | None = None
+        self._reported_color_mired: int | None = None
+        self._attr_color_mode = ColorMode.COLOR_TEMP
 
     @property
     def color_mode(self) -> ColorMode:
@@ -191,39 +266,105 @@ class ColorTemperatureLight(DimmableLight):
         """Return the colour temperature in kelvin."""
         return self._color_temp_kelvin
 
+    def _publish_requested_state(
+        self, state: bool, brightness: int | None = None
+    ) -> int:
+        """Show the requested state and drop a colour temperature we're no longer waiting on."""
+        self._optimistic_color_mired = None
+        return super()._publish_requested_state(state, brightness)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on, and apply brightness and/or colour temperature if given."""
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
-
-        if self._state is not True:
-            await self.hass.async_add_executor_job(
-                self._light.turn_on, self._local_address is not None
-            )
-            self._state = True
-
         if brightness is not None:
             brightness = max(0, min(255, int(brightness)))
-            dim_level = round(brightness * self._max_brightness / 255)
-            await self.hass.async_add_executor_job(self._light.dim, dim_level, False)
-
         if kelvin is not None:
             kelvin = max(MIN_KELVIN, min(MAX_KELVIN, int(kelvin)))
-            mired = round(1_000_000 / kelvin)
-            await self.hass.async_add_executor_job(
-                self._light.change_color_temperature, mired, False
-            )
-            self._color_temp_kelvin = kelvin
-            self.async_write_ha_state()
 
-    def _read_status(self, status: list) -> None:
+        was_off = self._state is not True
+        if not was_off and brightness is None and kelvin is None:
+            return
+
+        previous = (self._state, self._brightness, self._color_temp_kelvin)
+        self._state = True
+        if brightness is not None:
+            self._brightness = brightness
+        self._optimistic_brightness = brightness
+        if kelvin is not None:
+            self._color_temp_kelvin = kelvin
+            self._optimistic_color_mired = round(1_000_000 / kelvin)
+        else:
+            self._optimistic_color_mired = None
+        generation = self._optimistic.begin()
+        self.async_write_ha_state()
+
+        try:
+            if was_off:
+                await self.coordinator.command_queue.run(
+                    self._light.turn_on, self._local_address is not None
+                )
+            if brightness is not None:
+                dim_level = round(brightness * self._max_brightness / 255)
+                await self.coordinator.command_queue.run(
+                    self._light.dim, dim_level, False
+                )
+            if kelvin is not None:
+                mired = round(1_000_000 / kelvin)
+                await self.coordinator.command_queue.run(
+                    self._light.change_color_temperature, mired, False
+                )
+        except Exception:
+            if self._optimistic.fail(generation):
+                (
+                    self._state,
+                    self._brightness,
+                    self._color_temp_kelvin,
+                ) = previous
+                self._optimistic_brightness = None
+                self._optimistic_color_mired = None
+                self.async_write_ha_state()
+            raise
+        else:
+            self._optimistic.finish(generation)
+
+    def _read_hub_status(self) -> tuple[bool | None, int | None]:
+        """Return hub status, clearing any colour temperature from the previous read."""
+        self._reported_color_temp = None
+        self._reported_color_mired = None
+        return super()._read_hub_status()
+
+    def _read_status(self, status: list) -> tuple[bool | None, int | None]:
         """Read on/off, brightness and colour temperature from the status list."""
-        super()._read_status(status)
+        state, brightness = super()._read_status(status)
+        self._reported_color_temp = None
+        self._reported_color_mired = None
         ct_index = self._light.device_config.color_temperature_function
         if ct_index is not None and 0 <= ct_index < len(status):
             raw = status[ct_index]
             _LOGGER.debug("%s raw colour temperature value: %s", self._light.name, raw)
             if isinstance(raw, (int, float)) and raw > 0:
-                self._color_temp_kelvin = max(
+                self._reported_color_mired = int(round(raw))
+                self._reported_color_temp = max(
                     MIN_KELVIN, min(MAX_KELVIN, round(1_000_000 / raw))
                 )
+        return state, brightness
+
+    def _hub_status_matches(self, state: bool | None, brightness: int | None) -> bool:
+        """Return True when on/off, brightness and colour temperature match."""
+        if not super()._hub_status_matches(state, brightness):
+            return False
+        if self._optimistic_color_mired is None:
+            return True
+        if self._reported_color_mired is None:
+            return False
+        return abs(self._reported_color_mired - self._optimistic_color_mired) <= 1
+
+    def _apply_reported_status(
+        self, state: bool | None, brightness: int | None
+    ) -> None:
+        """Copy hub status, including colour temperature, onto the entity."""
+        super()._apply_reported_status(state, brightness)
+        if self._reported_color_temp is not None:
+            self._color_temp_kelvin = self._reported_color_temp
+        self._optimistic_color_mired = None

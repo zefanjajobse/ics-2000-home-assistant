@@ -39,5 +39,19 @@
         "home_id_not_set": {
             "message": "The config is missing a home id"
         }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "data": {
+                    "command_interval": "Seconds between commands"
+                },
+                "data_description": {
+                    "command_interval": "How long to wait after one command before the next RF command is sent. Use 0 to send commands one at a time with no extra pause."
+                },
+                "description": "The ICS-2000 sends RF that is not verified. Commands are sent one at a time, with this pause between them.",
+                "title": "ICS-2000"
+            }
+        }
     }
 }
