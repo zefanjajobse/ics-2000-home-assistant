@@ -4,12 +4,12 @@ version = "0.1.0"
 description = ""
 authors = ["iiTzArcur <zefanjaj@gmail.com>"]
 readme = "README.md"
-package-mode = false 
+package-mode = false
 
 [tool.poetry.dependencies]
 python =  ">=3.13.2,<3.14"
 homeassistant = "^2025.12.0"
-ics-2000-python = "0.1.7"
+ics-2000-python = "0.1.9"
 
 [build-system]
 requires = ["poetry-core"]
