@@ -18,6 +18,8 @@ from .coordinator import ICS200Coordinator
 
 from . import HubConfigEntry
 from .const import DOMAIN
+from .optimistic import OptimisticState
+from .queue import needs_command_pause
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +56,8 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
         super().__init__(coordinator, context=str(switch.entity_id))
         self._switch = switch
         self._state = False
+        self._optimistic = OptimisticState()
+        self._paced = needs_command_pause(switch.device_config.model_name)
         self._local_address = local_address
         self._attr_unique_id = str(switch.entity_id)
         self._attr_device_info = DeviceInfo(
@@ -76,22 +80,62 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
         """Return true if switch is on."""
         return self._state
 
+    def _publish_requested_state(self, state: bool) -> int:
+        """Show the requested state now and return the request id."""
+        self._state = state
+        generation = self._optimistic.begin()
+        self.async_write_ha_state()
+        return generation
+
+    async def _send_command(self, generation: int, previous: bool, func, *args) -> None:
+        """Queue the hub command, keeping the requested state visible."""
+        try:
+            await self.coordinator.command_queue.run(func, *args, paced=self._paced)
+        except Exception:
+            if self._optimistic.fail(generation):
+                self._state = previous
+                self.async_write_ha_state()
+            raise
+        else:
+            self._optimistic.finish(generation)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Instruct the switch to turn on."""
-        await self.hass.async_add_executor_job(
-            self._switch.turn_on, self._local_address is not None
+        previous = self._state
+        generation = self._publish_requested_state(True)
+        await self._send_command(
+            generation,
+            previous,
+            self._switch.turn_on,
+            self._local_address is not None,
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Instruct the switch to turn off."""
-        await self.hass.async_add_executor_job(
-            self._switch.turn_off, self._local_address is not None
+        previous = self._state
+        generation = self._publish_requested_state(False)
+        await self._send_command(
+            generation,
+            previous,
+            self._switch.turn_off,
+            self._local_address is not None,
         )
+
+    def _read_hub_state(self) -> bool | None:
+        """Return the on/off state last reported by the hub."""
+        status = self.coordinator.hub.device_statuses.get(self._switch.entity_id, [])
+        if self._switch.device_config.on_off_function is None or len(status) == 0:
+            return None
+        return status[self._switch.device_config.on_off_function] == 1
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        status = self.coordinator.hub.device_statuses.get(self._switch.entity_id, [])
-        if self._switch.device_config.on_off_function is not None and len(status) > 0:
-            self._state = status[self._switch.device_config.on_off_function] == 1
+        state = self._read_hub_state()
+        if self._optimistic.active:
+            if state != self._state:
+                return
+            self._optimistic.confirmed()
+        if state is not None:
+            self._state = state
         self.async_write_ha_state()
