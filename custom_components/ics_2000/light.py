@@ -83,7 +83,8 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
             name=str(light.name),
             model=light.device_config.model_name,
             model_id=str(light.device_data.device),
-            sw_version=str(light.device_data.data.get("module", {}).get("version", "")),
+            sw_version=str(light.device_data.data.get(
+                "module", {}).get("version", "")),
         )
 
     @property
@@ -128,8 +129,12 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self.async_write_ha_state()
         return generation
 
-    async def _send_command(self, generation: int, previous: tuple, func, *args) -> None:
+    async def _send_command(self, generation: int, previous: tuple, func, send_local: bool | None = None, *args) -> None:
         """Queue the hub command, keeping the requested state visible."""
+        if send_local is not None:
+            args = (args + (send_local,))
+        if (send_local):
+            await self.hass.async_add_executor_job(func, *args)
         try:
             await self.coordinator.command_queue.run(func, *args, paced=self._paced)
         except Exception:
@@ -152,7 +157,7 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
             previous = (self._state, self._brightness)
             generation = self._publish_requested_state(True, brightness)
             await self._send_command(
-                generation, previous, self._light.dim, dim_level, False
+                generation, previous,  self._light.dim, False, dim_level
             )
             return
         previous = (self._state, self._brightness)
@@ -192,13 +197,15 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
             and 0 <= dim_index < len(status)
             and isinstance(status[dim_index], (int, float))
         ):
-            raw_brightness = max(0, min(self._max_brightness, status[dim_index]))
+            raw_brightness = max(
+                0, min(self._max_brightness, status[dim_index]))
             brightness = round(raw_brightness * 255 / self._max_brightness)
         return state, brightness
 
     def _read_hub_status(self) -> tuple[bool | None, int | None]:
         """Return the on/off state and brightness last reported by the hub."""
-        status = self.coordinator.hub.device_statuses.get(self._light.entity_id)
+        status = self.coordinator.hub.device_statuses.get(
+            self._light.entity_id)
         if isinstance(status, (list, tuple)):
             return self._read_status(list(status))
         return None, None
@@ -349,7 +356,8 @@ class ColorTemperatureLight(DimmableLight):
         ct_index = self._light.device_config.color_temperature_function
         if ct_index is not None and 0 <= ct_index < len(status):
             raw = status[ct_index]
-            _LOGGER.debug("%s raw colour temperature value: %s", self._light.name, raw)
+            _LOGGER.debug("%s raw colour temperature value: %s",
+                          self._light.name, raw)
             if isinstance(raw, (int, float)) and raw > 0:
                 self._reported_color_mired = int(round(raw))
                 self._reported_color_temp = max(
