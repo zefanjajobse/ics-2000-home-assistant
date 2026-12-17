@@ -39,5 +39,19 @@
         "home_id_not_set": {
             "message": "The config is missing a home id"
         }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "data": {
+                    "command_interval": "Seconds between Kaku commands"
+                },
+                "data_description": {
+                    "command_interval": "How long to wait after one old Kaku command before the next. Zigbee and Somfy commands are sent straight away. Use 0 to send Kaku commands one at a time with no extra pause."
+                },
+                "description": "Old Kaku devices share one RF transmitter, so those commands are sent one at a time with this pause between them. Zigbee and Somfy commands are not delayed.",
+                "title": "ICS-2000"
+            }
+        }
     }
 }

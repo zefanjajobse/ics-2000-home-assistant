@@ -6,16 +6,26 @@ import logging
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import CONF_IP_ADDRESS, CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
 from ics_2000.exceptions import InvalidAuthException
 from ics_2000.hub import Hub
 
-from .const import CONF_HOME_ID, DOMAIN
+from .const import (
+    CONF_COMMAND_INTERVAL,
+    CONF_HOME_ID,
+    DEFAULT_COMMAND_INTERVAL,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,6 +34,22 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Required(CONF_USERNAME): str,
         vol.Required(CONF_PASSWORD): str,
         vol.Optional(CONF_IP_ADDRESS): str,
+    }
+)
+
+OPTIONS_SCHEMA = vol.Schema(
+    {
+        vol.Required(
+            CONF_COMMAND_INTERVAL, default=DEFAULT_COMMAND_INTERVAL
+        ): selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0,
+                max=30,
+                step=0.5,
+                mode=selector.NumberSelectorMode.BOX,
+                unit_of_measurement="s",
+            )
+        )
     }
 )
 
@@ -64,6 +90,14 @@ class Ics2000ConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     MINOR_VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: ConfigEntry,
+    ) -> Ics2000OptionsFlow:
+        """Create the options flow."""
+        return Ics2000OptionsFlow()
 
     async def _async_select_home(self, homes: dict[str, str]) -> ConfigFlowResult:
         options = [
@@ -128,6 +162,24 @@ class Ics2000ConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle the initial step."""
         return await self._validate_and_create_entry(user_input)
+
+
+class Ics2000OptionsFlow(OptionsFlowWithReload):
+    """Handle ICS-2000 options."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Manage the command spacing."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
+        )
 
 
 class AccountHasNoHomes(HomeAssistantError):
