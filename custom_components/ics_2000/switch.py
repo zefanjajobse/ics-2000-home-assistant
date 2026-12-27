@@ -97,7 +97,8 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
                 self._state = previous
                 self.async_write_ha_state()
             raise
-        else:
+        finally:
+            # Also after a cancelled call; a failed request is no longer current here.
             self._optimistic.finish(generation)
 
     async def async_turn_on(self, **kwargs: Any) -> None:

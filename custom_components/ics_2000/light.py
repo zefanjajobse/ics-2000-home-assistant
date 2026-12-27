@@ -139,7 +139,8 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
                 self._optimistic_brightness = None
                 self.async_write_ha_state()
             raise
-        else:
+        finally:
+            # Also after a cancelled call; a failed request is no longer current here.
             self._optimistic.finish(generation)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -335,7 +336,8 @@ class ColorTemperatureLight(DimmableLight):
                 self._optimistic_color_mired = None
                 self.async_write_ha_state()
             raise
-        else:
+        finally:
+            # Also after a cancelled call; a failed request is no longer current here.
             self._optimistic.finish(generation)
 
     def _read_hub_status(self) -> tuple[bool | None, int | None]:
