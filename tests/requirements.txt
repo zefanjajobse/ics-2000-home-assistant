@@ -1,0 +1,4 @@
+# Home Assistant 2025.12.1, the version in poetry.lock. Needs Python 3.13.
+pytest-homeassistant-custom-component==0.13.299
+ics-2000-python==0.1.9
+pycares==4.11.0
