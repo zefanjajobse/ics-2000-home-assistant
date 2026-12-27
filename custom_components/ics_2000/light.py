@@ -129,12 +129,8 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
         self.async_write_ha_state()
         return generation
 
-    async def _send_command(self, generation: int, previous: tuple, func, send_local: bool | None = None, *args) -> None:
+    async def _send_command(self, generation: int, previous: tuple, func, *args) -> None:
         """Queue the hub command, keeping the requested state visible."""
-        if send_local is not None:
-            args = (args + (send_local,))
-        if (send_local):
-            await self.hass.async_add_executor_job(func, *args)
         try:
             await self.coordinator.command_queue.run(func, *args, paced=self._paced)
         except Exception:
@@ -157,7 +153,7 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
             previous = (self._state, self._brightness)
             generation = self._publish_requested_state(True, brightness)
             await self._send_command(
-                generation, previous,  self._light.dim, False, dim_level
+                generation, previous, self._light.dim, dim_level, False
             )
             return
         previous = (self._state, self._brightness)
