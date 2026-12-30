@@ -33,8 +33,7 @@ async def async_setup_entry(
 
     async_add_entities(
         [
-            Switch(entry.runtime_data, entity,
-                   entry.runtime_data.hub.local_address)
+            Switch(entry.runtime_data, entity, entry.runtime_data.hub.local_address)
             for entity in entry.runtime_data.hub.devices
             if type(entity) is switch_device.SwitchDevice
         ]
@@ -88,8 +87,19 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
         self.async_write_ha_state()
         return generation
 
-    async def _send_command(self, generation: int, previous: bool, func, *args) -> None:
+    async def _send_command(
+        self,
+        generation: int,
+        previous: bool,
+        func,
+        send_local: bool | None = None,
+        *args,
+    ) -> None:
         """Queue the hub command, keeping the requested state visible."""
+        if send_local is not None:
+            args = args + (send_local,)
+        if send_local:
+            return await self.hass.async_add_executor_job(func, *args)
         try:
             await self.coordinator.command_queue.run(func, *args, paced=self._paced)
         except Exception:
@@ -98,7 +108,6 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
                 self.async_write_ha_state()
             raise
         finally:
-            # Also after a cancelled call; a failed request is no longer current here.
             self._optimistic.finish(generation)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -125,8 +134,7 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
 
     def _read_hub_state(self) -> bool | None:
         """Return the on/off state last reported by the hub."""
-        status = self.coordinator.hub.device_statuses.get(
-            self._switch.entity_id, [])
+        status = self.coordinator.hub.device_statuses.get(self._switch.entity_id, [])
         if self._switch.device_config.on_off_function is None or len(status) == 0:
             return None
         return status[self._switch.device_config.on_off_function] == 1
