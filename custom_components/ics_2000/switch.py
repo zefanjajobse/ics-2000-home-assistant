@@ -87,19 +87,8 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
         self.async_write_ha_state()
         return generation
 
-    async def _send_command(
-        self,
-        generation: int,
-        previous: bool,
-        func,
-        send_local: bool | None = None,
-        *args,
-    ) -> None:
+    async def _send_command(self, generation: int, previous: bool, func, *args) -> None:
         """Queue the hub command, keeping the requested state visible."""
-        if send_local is not None:
-            args = args + (send_local,)
-        if send_local:
-            return await self.hass.async_add_executor_job(func, *args)
         try:
             await self.coordinator.command_queue.run(func, *args, paced=self._paced)
         except Exception:
@@ -108,6 +97,7 @@ class Switch(CoordinatorEntity[ICS200Coordinator], SwitchEntity):
                 self.async_write_ha_state()
             raise
         finally:
+            # Also after a cancelled call; a failed request is no longer current here.
             self._optimistic.finish(generation)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
