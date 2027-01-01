@@ -147,6 +147,10 @@ class DimmableLight(CoordinatorEntity[ICS200Coordinator], LightEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on without dimming, or dim an already-on light."""
         brightness = kwargs.get(ATTR_BRIGHTNESS)
+        if brightness is None and self._paced and self._state is True:
+            # A second ON starts the dimming cycle of old Kaku dimmers, so ask for the
+            # current level instead of skipping: the light may be off after all.
+            brightness = self._brightness or None
         if brightness is not None:
             if self._state is not True:
                 return

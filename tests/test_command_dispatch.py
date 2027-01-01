@@ -446,3 +446,68 @@ async def test_cancelled_command_keeps_a_newer_request(
 
     assert transport.sent == [("local", LAMP_B, ON_OFF, 1), ("local", LAMP_A, ON_OFF, 1)]
     assert hass.states.get(entities[LAMP_A]).state == "on"
+
+
+async def test_turning_on_a_lit_dimmer_does_not_send_on_again(
+    hass: HomeAssistant, transport: Transport, clock: Clock
+) -> None:
+    """A second ON would start the dimming cycle, so the current level is sent.
+
+    The hub does not see every remote control, so the light may really be off. That is
+    why a command is still sent instead of skipping the action.
+    """
+    entities = await setup_hub(hass)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    await call(hass, entities[LAMP_A], "turn_on")
+    clock.now += optimistic.CATCH_UP_SECONDS + 1
+    entry.runtime_data.hub.device_statuses[LAMP_A] = [1, 8]
+    entry.runtime_data.async_set_updated_data({})
+    transport.sent.clear()
+
+    await call(hass, entities[LAMP_A], "turn_on")
+
+    assert transport.sent == [("cloud", LAMP_A, DIM, 8)]
+    assert hass.states.get(entities[LAMP_A]).state == "on"
+    assert hass.states.get(entities[LAMP_A]).attributes["brightness"] == 136
+
+
+async def test_quick_off_and_on_of_a_lit_dimmer_sends_on(
+    hass: HomeAssistant, transport: Transport
+) -> None:
+    """While OFF still waits in the queue, the next ON is a normal ON."""
+    entities = await setup_hub(hass, interval=4)
+    await call(hass, entities[LAMP_A], "turn_on")
+
+    await asyncio.gather(
+        call(hass, entities[LAMP_B], "turn_on"),
+        call(hass, entities[LAMP_A], "turn_off"),
+        call(hass, entities[LAMP_A], "turn_on"),
+    )
+
+    assert transport.sent == [
+        ("local", LAMP_A, ON_OFF, 1),
+        ("local", LAMP_B, ON_OFF, 1),
+        ("local", LAMP_A, ON_OFF, 0),
+        ("local", LAMP_A, ON_OFF, 1),
+    ]
+    assert hass.states.get(entities[LAMP_A]).state == "on"
+
+
+async def test_turn_on_after_a_cancelled_turn_on_still_reaches_the_light(
+    hass: HomeAssistant, transport: Transport
+) -> None:
+    """A restarted script may cancel an ON that was never sent; the next one counts."""
+    entities = await setup_hub(hass)
+    transport.release.clear()
+    busy = hass.async_create_task(call(hass, entities[LAMP_B], "turn_on"))
+    assert await hass.async_add_executor_job(transport.started.wait, 5)
+    waiting = hass.async_create_task(call(hass, entities[LAMP_A], "turn_on"))
+    await asyncio.sleep(0)
+    waiting.cancel()
+    transport.release.set()
+    await busy
+    transport.sent.clear()
+
+    await call(hass, entities[LAMP_A], "turn_on")
+
+    assert transport.sent == [("cloud", LAMP_A, DIM, 15)]
